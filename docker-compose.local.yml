@@ -1,0 +1,10 @@
+# Override LOCAL (Docker Desktop) — NÃO faz parte da entrega.
+# Publica o console na porta 80 pra o redirect sem-porta (http://localhost/login)
+# resolver sem reverse proxy. Em produção o cliente põe Traefik/Nginx + domínio na
+# frente (aí a URL não tem porta e tudo funciona como no SaaS).
+#
+# Uso: docker compose -f docker-compose.enterprise.yml -f docker-compose.local.yml up -d
+services:
+  console:
+    ports:
+      - "127.0.0.1:80:80"

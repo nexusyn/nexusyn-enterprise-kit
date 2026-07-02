@@ -1,0 +1,239 @@
+# Nexusyn Enterprise (self-hosted) — stack completa
+#
+# Engine (-tags=enterprise, COM trava de licença) + worker + Postgres, e o
+# console (dashboard) com billing DESLIGADO. Tudo self-contained (imagens embutem
+# código+deps) e ligado em 127.0.0.1 (secure-by-default; exponha via reverse proxy).
+#
+# As imagens são PRÉ-BUILDADAS pela RedFoxCode e publicadas no GHCR do kit
+# (ghcr.io/nexusyn/nexus-*-enterprise) — o cliente nunca builda a partir de
+# código-fonte nem tem acesso ao mono repo privado. Ver README.md.
+#
+# Gerado/gerido pelo install.sh. Suba com:  docker compose -f docker-compose.enterprise.yml up -d
+#
+# Duas fontes de env:
+#   .env         → interpolação do compose + env_file do engine
+#   console.env  → montado como /var/www/html/.env (Laravel) nos serviços do console
+
+name: nexusyn-enterprise
+
+services:
+  # ───── Engine (Go) — edição enterprise (gate de licença ativo) ─────
+  nexus:
+    image: ${NEXUSYN_ENGINE_IMAGE:-ghcr.io/nexusyn/nexus-engine-enterprise}:${VERSION:-latest}
+    container_name: nexusyn-ent-engine
+    restart: unless-stopped
+    # FIX 2 (auditoria 2026-07-02): teto de memória — default ajustável, evita que
+    # o engine derrube o host em caso de leak/pico. Suba se sua carga precisar.
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:8044:8044"
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://nexus_app:${APP_USER_PASSWORD:?defina APP_USER_PASSWORD}@nexus-postgres:5432/nexus?sslmode=disable
+      ADMIN_DATABASE_URL: postgres://nexus:${ENGINE_DB_PASSWORD:?defina ENGINE_DB_PASSWORD}@nexus-postgres:5432/nexus?sslmode=disable
+      VECTOR_INDEX: ${VECTOR_INDEX:-hnsw}
+      # ── Licença (edição enterprise) ──
+      NEXUSYN_LICENSE_KEY: ${NEXUSYN_LICENSE_KEY:?defina NEXUSYN_LICENSE_KEY}
+      NEXUSYN_CONTROL_PLANE_URL: ${NEXUSYN_CONTROL_PLANE_URL:-https://app.nexusyn.ai}
+      NEXUSYN_LICENSE_CACHE: /var/lib/nexusyn/license.json
+      NEXUSYN_INSTANCE_ID: ${NEXUSYN_INSTANCE_ID:-}
+    volumes:
+      - license-cache:/var/lib/nexusyn
+    depends_on:
+      nexus-postgres:
+        condition: service_healthy
+    networks: [nexusyn-ent]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/nexus", "health-check"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+  worker:
+    image: ${NEXUSYN_ENGINE_IMAGE:-ghcr.io/nexusyn/nexus-engine-enterprise}:${VERSION:-latest}
+    container_name: nexusyn-ent-worker
+    restart: unless-stopped
+    # FIX 2 (auditoria 2026-07-02): teto de memória — default ajustável.
+    mem_limit: 512m
+    command: ["serve", "--worker"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://nexus_app:${APP_USER_PASSWORD:?defina APP_USER_PASSWORD}@nexus-postgres:5432/nexus?sslmode=disable
+      ADMIN_DATABASE_URL: postgres://nexus:${ENGINE_DB_PASSWORD:?defina ENGINE_DB_PASSWORD}@nexus-postgres:5432/nexus?sslmode=disable
+      NEXUSYN_LICENSE_KEY: ${NEXUSYN_LICENSE_KEY:?defina NEXUSYN_LICENSE_KEY}
+      NEXUSYN_CONTROL_PLANE_URL: ${NEXUSYN_CONTROL_PLANE_URL:-https://app.nexusyn.ai}
+      NEXUSYN_LICENSE_CACHE: /var/lib/nexusyn/license.json
+    volumes:
+      - license-cache:/var/lib/nexusyn
+    depends_on:
+      nexus-postgres:
+        condition: service_healthy
+      nexus:
+        condition: service_started
+    networks: [nexusyn-ent]
+    healthcheck:
+      disable: true
+
+  # ───── Postgres do engine (pgvector público; índice hnsw) ─────
+  nexus-postgres:
+    image: pgvector/pgvector:pg17
+    container_name: nexusyn-ent-postgres
+    restart: unless-stopped
+    # FIX 1 (auditoria 2026-07-02): sem isto o Postgres roda com defaults baixos
+    # (shared_buffers=128MB) — ruim pro índice HNSW de embeddings. Valores
+    # espelham o command: do postgres em engine/docker-compose.yml (SaaS), um
+    # pouco mais conservadores pra um host self-hosted típico. Ajuste pro seu
+    # hardware (regra prática: shared_buffers ~= 25% da RAM do host).
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - effective_cache_size=1GB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - maintenance_work_mem=128MB
+    # FIX 2 (auditoria 2026-07-02): teto de memória — default ajustável. Acima do
+    # shared_buffers (256MB) + margem pra work_mem/conexões/overhead do SO.
+    mem_limit: 1536m
+    environment:
+      POSTGRES_DB: nexus
+      POSTGRES_USER: nexus
+      POSTGRES_PASSWORD: ${ENGINE_DB_PASSWORD:?defina ENGINE_DB_PASSWORD}
+      APP_USER_PASSWORD: ${APP_USER_PASSWORD:?defina APP_USER_PASSWORD}
+    volumes:
+      - engine-pgdata:/var/lib/postgresql/data
+      - ./postgres-init.sh:/docker-entrypoint-initdb.d/10-create-nexus-app.sh:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    networks: [nexusyn-ent]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nexus -d nexus"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ───── Console (dashboard) — self-contained, billing OFF ─────
+  console:
+    image: ${NEXUSYN_CONSOLE_IMAGE:-ghcr.io/nexusyn/nexus-console-enterprise}:${VERSION:-latest}
+    container_name: nexusyn-ent-console
+    restart: unless-stopped
+    # FIX 2 (auditoria 2026-07-02): teto de memória — default ajustável.
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:8110:80"
+    volumes:
+      - ./console.env:/var/www/html/.env:ro
+      - console-storage:/var/www/html/storage
+    depends_on:
+      - console-postgres
+      - console-redis
+    networks: [nexusyn-ent]
+
+  console-worker:
+    image: ${NEXUSYN_CONSOLE_IMAGE:-ghcr.io/nexusyn/nexus-console-enterprise}:${VERSION:-latest}
+    container_name: nexusyn-ent-console-worker
+    restart: unless-stopped
+    # FIX 2 (auditoria 2026-07-02): teto de memória — default ajustável.
+    mem_limit: 512m
+    command: php artisan queue:work --tries=3 --sleep=2
+    volumes:
+      - ./console.env:/var/www/html/.env:ro
+      - console-storage:/var/www/html/storage
+    depends_on:
+      - console-postgres
+      - console-redis
+    networks: [nexusyn-ent]
+
+  console-scheduler:
+    image: ${NEXUSYN_CONSOLE_IMAGE:-ghcr.io/nexusyn/nexus-console-enterprise}:${VERSION:-latest}
+    container_name: nexusyn-ent-console-scheduler
+    restart: unless-stopped
+    # FIX 2 (auditoria 2026-07-02): teto de memória — default ajustável (schedule:work
+    # é leve, mas evita que um comando agendado descontrolado derrube o host).
+    mem_limit: 256m
+    command: php artisan schedule:work
+    volumes:
+      - ./console.env:/var/www/html/.env:ro
+      - console-storage:/var/www/html/storage
+    depends_on:
+      - console-postgres
+      - console-redis
+    networks: [nexusyn-ent]
+
+  console-postgres:
+    image: postgres:17
+    container_name: nexusyn-ent-console-postgres
+    restart: unless-stopped
+    # FIX 2 (auditoria 2026-07-02): teto de memória — default ajustável.
+    mem_limit: 1536m
+    environment:
+      POSTGRES_DB: nexus_console
+      POSTGRES_USER: nexus_console
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?defina DB_PASSWORD}
+    volumes:
+      - console-pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5435:5432"
+    networks: [nexusyn-ent]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nexus_console -d nexus_console"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  console-redis:
+    image: redis:8-alpine
+    container_name: nexusyn-ent-console-redis
+    restart: unless-stopped
+    # FIX 2 (auditoria 2026-07-02): teto de memória — default ajustável.
+    mem_limit: 256m
+    # FIX 3 (auditoria 2026-07-02): --maxmemory + allkeys-lru evita que o Redis
+    # cresça sem limite (sem eviction, um consumidor com bug enche a RAM do host).
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?defina REDIS_PASSWORD}", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "127.0.0.1:6382:6379"
+    volumes:
+      - console-redis-data:/data
+    networks: [nexusyn-ent]
+
+  # FIX 4 (auditoria 2026-07-02): Desabilitado por padrão — não usado (SCOUT_DRIVER=
+  # database; laravel/scout nem está no composer.json do console). Subia com
+  # credencial exposta sem propósito real no host do cliente self-hosted (superfície
+  # morta). Continua definido, só não sobe em `docker compose up` — ative com:
+  #   docker compose -f docker-compose.enterprise.yml --profile search up -d console-meilisearch
+  # (e troque SCOUT_DRIVER=meilisearch em console.env se for realmente usar).
+  console-meilisearch:
+    image: getmeili/meilisearch:v1.13
+    container_name: nexusyn-ent-console-meili
+    restart: unless-stopped
+    profiles: ["search"]
+    # FIX 2 (auditoria 2026-07-02): teto de memória — default ajustável.
+    mem_limit: 512m
+    environment:
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?defina MEILI_MASTER_KEY}
+      MEILI_ENV: production
+    ports:
+      - "127.0.0.1:7703:7700"
+    volumes:
+      - console-meili-data:/meili_data
+    networks: [nexusyn-ent]
+
+volumes:
+  engine-pgdata:
+  license-cache:
+  console-pgdata:
+  console-redis-data:
+  console-meili-data:
+  console-storage:
+
+networks:
+  nexusyn-ent:
+    name: nexusyn-ent
+    driver: bridge
