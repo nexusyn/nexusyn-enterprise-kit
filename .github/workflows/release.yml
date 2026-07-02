@@ -43,6 +43,11 @@ jobs:
           token: ${{ secrets.MONO_READONLY_PAT }}
           path: mono
 
+      - name: Set up QEMU (emulação pra build arm64 no runner amd64)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -53,11 +58,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Multi-arch (amd64+arm64): o build local antigo casava automaticamente
+      # com a arquitetura do host do cliente (Mac M-series, servidor Graviton,
+      # etc.) — pré-buildado precisa dos dois manifests pra não regredir isso.
       - name: Build & push engine (enterprise)
         uses: docker/build-push-action@v6
         with:
           context: mono/engine
           file: mono/engine/docker/Dockerfile.nexus
+          platforms: linux/amd64,linux/arm64
           build-args: |
             GO_TAGS=enterprise
             VERSION=${{ inputs.version }}
@@ -72,6 +81,7 @@ jobs:
         with:
           context: mono/console
           file: mono/console/docker/php/Dockerfile
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: |
             ghcr.io/nexusyn/nexus-console-enterprise:${{ inputs.version }}
