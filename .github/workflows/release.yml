@@ -31,12 +31,12 @@ jobs:
       packages: write
     steps:
       - name: Checkout kit repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: kit
 
       - name: Checkout mono (source privado, read-only)
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: nexusyn/nexusyn
           ref: ${{ inputs.ref }}
@@ -44,15 +44,15 @@ jobs:
           path: mono
 
       - name: Set up QEMU (emulação pra build arm64 no runner amd64)
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         with:
           platforms: arm64
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Login GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -62,7 +62,7 @@ jobs:
       # com a arquitetura do host do cliente (Mac M-series, servidor Graviton,
       # etc.) — pré-buildado precisa dos dois manifests pra não regredir isso.
       - name: Build & push engine (enterprise)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: mono/engine
           file: mono/engine/docker/Dockerfile.nexus
@@ -77,7 +77,7 @@ jobs:
             ghcr.io/nexusyn/nexus-engine-enterprise:latest
 
       - name: Build & push console (self-contained)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: mono/console
           file: mono/console/docker/php/Dockerfile
@@ -88,6 +88,10 @@ jobs:
             ghcr.io/nexusyn/nexus-console-enterprise:latest
 
       - name: Sync deploy/enterprise/* pro kit repo
+        # Os inputs entram por env, nunca interpolados direto no script (evita injeção no shell).
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           rsync -a --delete --exclude='.git' --exclude='.github' mono/deploy/enterprise/ kit/
@@ -98,6 +102,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "sem mudanças no kit"
           else
-            git commit -m "sync: deploy/enterprise @ ${{ inputs.ref }} (version ${{ inputs.version }})"
+            git commit -m "sync: deploy/enterprise @ ${INPUT_REF} (version ${INPUT_VERSION})"
             git push
           fi
